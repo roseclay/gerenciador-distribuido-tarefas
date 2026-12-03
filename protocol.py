@@ -11,8 +11,10 @@ import json
 from typing import Any, BinaryIO
 
 
+# Estes valores fazem parte do contrato do protocolo. Cliente e servidor usam
+# as mesmas constantes para não discordarem sobre versão ou tamanho máximo.
 PROTOCOL_NAME = "GDT/1.0"
-MAX_MESSAGE_SIZE = 65_536
+MAX_MESSAGE_SIZE = 65_536  # 64 KiB, contando o byte final de quebra de linha.
 
 
 class ProtocolError(ValueError):
@@ -24,7 +26,12 @@ def make_message(
     request_id: str | None,
     payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Cria um envelope de mensagem válido."""
+    """Monta o envelope comum a todas as mensagens do GDT.
+
+    O ``payload`` muda conforme a operação, mas os quatro campos externos são
+    sempre os mesmos. ``request_id`` é ``None`` somente nos eventos espontâneos
+    enviados pelo servidor.
+    """
     return {
         "protocol": PROTOCOL_NAME,
         "type": message_type,
@@ -34,8 +41,15 @@ def make_message(
 
 
 def encode_message(message: dict[str, Any]) -> bytes:
-    """Serializa uma mensagem e acrescenta o delimitador de quadro."""
+    """Transforma o dicionário em bytes prontos para enviar pelo socket.
+
+    TCP transporta um fluxo contínuo de bytes e não preserva fronteiras entre
+    mensagens. A quebra de linha acrescentada no final funciona como nosso
+    delimitador: o receptor lê até ``\n`` para obter um quadro completo.
+    """
     try:
+        # ensure_ascii=False mantém os acentos em UTF-8. Os separadores
+        # compactos economizam bytes sem alterar o conteúdo do JSON.
         encoded = json.dumps(
             message, ensure_ascii=False, separators=(",", ":")
         ).encode("utf-8") + b"\n"
@@ -48,7 +62,8 @@ def encode_message(message: dict[str, Any]) -> bytes:
 
 
 def decode_message(raw_line: bytes) -> dict[str, Any]:
-    """Decodifica e valida a estrutura comum de uma mensagem recebida."""
+    """Converte bytes recebidos em dicionário e valida o envelope comum."""
+    # Sem o delimitador não sabemos se recebemos a mensagem inteira.
     if not raw_line.endswith(b"\n"):
         raise ProtocolError("mensagem sem delimitador de fim de quadro")
     if len(raw_line) > MAX_MESSAGE_SIZE:
@@ -61,6 +76,8 @@ def decode_message(raw_line: bytes) -> dict[str, Any]:
     except json.JSONDecodeError as exc:
         raise ProtocolError("JSON inválido") from exc
 
+    # A partir daqui são verificadas as regras estruturais do GDT/1.0. As
+    # regras específicas, como o tamanho de um título, ficam no servidor.
     if not isinstance(message, dict):
         raise ProtocolError("a raiz da mensagem deve ser um objeto JSON")
     if message.get("protocol") != PROTOCOL_NAME:
@@ -81,8 +98,12 @@ def read_message(stream: BinaryIO) -> dict[str, Any] | None:
 
     Retorna ``None`` quando o outro lado fecha a conexão de forma limpa.
     """
+    # Lemos no máximo um byte além do limite. Se esse byte existir, sabemos
+    # que o remetente ultrapassou o tamanho permitido sem carregar dados sem
+    # limite na memória.
     raw_line = stream.readline(MAX_MESSAGE_SIZE + 1)
     if raw_line == b"":
+        # No TCP, uma leitura vazia significa que a outra ponta fechou o fluxo.
         return None
     if len(raw_line) > MAX_MESSAGE_SIZE:
         raise ProtocolError("mensagem excede o limite de 65536 bytes")
